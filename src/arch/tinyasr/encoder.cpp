@@ -468,7 +468,6 @@ struct Builder {
         x = downsample(x, "encoder.downsample_output.bias", 2);
 
         auto projected = linear(x, "joiner.encoder_proj");
-        ggml_set_output(x);
         ggml_set_output(projected);
 
         BuildResult result;
@@ -516,7 +515,6 @@ transcribe_status run_tinyasr_encoder(TinyAsrSession & session, TinyAsrModel & m
         // BuildResult already created graph inside build; we need graph handle
         // to allocate. Rebuild a graph handle here from outputs.
         ggml_cgraph * graph = ggml_new_graph_custom(session.compute_ctx, 16384, false);
-        ggml_build_forward_expand(graph, outputs.values);
         ggml_build_forward_expand(graph, outputs.projected);
         if (session.sched == nullptr) {
             session.sched = ggml_backend_sched_new(model.plan.scheduler_list.data(), nullptr,
@@ -554,13 +552,10 @@ transcribe_status run_tinyasr_encoder(TinyAsrSession & session, TinyAsrModel & m
         }
         session.t_encode_us = ggml_time_us() - t0;
 
-        const int64_t frames = outputs.values->ne[1];
-        const int64_t dim = outputs.values->ne[0];
+        const int64_t frames = outputs.projected->ne[1];
+        const int64_t dim = outputs.projected->ne[0];
         session.enc_frames = static_cast<int32_t>(frames);
-        session.enc_values.resize(static_cast<size_t>(frames * dim));
         session.enc_projected.resize(static_cast<size_t>(frames * dim));
-        ggml_backend_tensor_get(outputs.values, session.enc_values.data(), 0,
-                                session.enc_values.size() * sizeof(float));
         ggml_backend_tensor_get(outputs.projected, session.enc_projected.data(), 0,
                                 session.enc_projected.size() * sizeof(float));
         return TRANSCRIBE_OK;
