@@ -8,6 +8,17 @@
 
 #include "tinyasr.h"
 
+#if TRANSCRIBE_HAS_BLAS
+#    ifdef __APPLE__
+#        ifndef ACCELERATE_NEW_LAPACK
+#            define ACCELERATE_NEW_LAPACK
+#        endif
+#        include <Accelerate/Accelerate.h>
+#    else
+#        include <cblas.h>
+#    endif
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +35,38 @@ namespace {
 
 constexpr int64_t kContextGroups = 128;
 constexpr int32_t kMaxSymbolsPerFrame = 10;
+
+#if !TRANSCRIBE_HAS_BLAS
+// Eight independent partial sums let the compiler auto-vectorize float32 FMA
+// without reassociating floats (a single running sum is a serial dependency).
+inline float dot_f32(const float * a, const float * b, int n) {
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        for (int k = 0; k < 8; ++k) {
+            acc[k] += a[j + k] * b[j + k];
+        }
+    }
+    float sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (; j < n; ++j) {
+        sum += a[j] * b[j];
+    }
+    return sum;
+}
+#endif
+
+// y = W @ x + b, where W is [out, in_dim] row-major, x is [in_dim], b is [out].
+void matvec_add(const float * W, const float * b, const float * x, int out, int in_dim, float * y) {
+#if TRANSCRIBE_HAS_BLAS
+    std::memcpy(y, b, static_cast<size_t>(out) * sizeof(float));
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, out, in_dim, 1.0f, W, in_dim, x, 1, 1.0f, y, 1);
+#else
+    for (int i = 0; i < out; ++i) {
+        const float * row = W + static_cast<size_t>(i) * in_dim;
+        y[i] = b[i] + dot_f32(row, x, in_dim);
+    }
+#endif
+}
 
 std::string trim_ascii(const std::string & input) {
     size_t begin = 0;
@@ -66,13 +109,28 @@ struct DecoderRunner {
     int32_t language = 0;
     std::vector<float> context;
     std::vector<float> combined;
-    std::vector<float> logits;
+    std::vector<float> allowed_w;
+    std::vector<float> allowed_b;
+    std::vector<float> allowed_logits;
 
     DecoderRunner(const TinyAsrModel & m, const std::vector<int32_t> & allowed_ids, int32_t lang)
         : model(m), allowed(allowed_ids), language(lang) {
+        const size_t n_allowed = allowed.size();
+        const size_t jdim = static_cast<size_t>(m.hp.joiner_dim);
         context.resize(static_cast<size_t>(m.hp.decoder_dim));
-        combined.resize(static_cast<size_t>(m.hp.joiner_dim));
-        logits.resize(static_cast<size_t>(m.hp.vocab_size));
+        combined.resize(jdim);
+        allowed_w.resize(n_allowed * jdim);
+        allowed_b.resize(n_allowed);
+        allowed_logits.resize(n_allowed);
+        // Pack only the active language's allowed joiner rows into a contiguous
+        // matrix so every beam step runs a single cache-friendly BLAS/SIMD sgemv.
+        const float * src_w = m.decoder.joiner_w.data();
+        const float * src_b = m.decoder.joiner_b.data();
+        for (size_t i = 0; i < n_allowed; ++i) {
+            const size_t id = static_cast<size_t>(allowed[i]);
+            std::memcpy(allowed_w.data() + i * jdim, src_w + id * jdim, jdim * sizeof(float));
+            allowed_b[i] = src_b[id];
+        }
     }
 
     PredictorState reset_state() const {
@@ -93,50 +151,35 @@ struct DecoderRunner {
         for (int64_t out = 0; out < dim; ++out) {
             const int64_t first = out / width * width;
             const float * kernel = kernel_all + out * width * 2;
-            double sum = 0.0;
+            float sum = 0.0f;
             for (int64_t i = 0; i < width; ++i) {
-                sum += static_cast<double>(previous[first + i]) * kernel[2 * i] +
-                       static_cast<double>(current[first + i]) * kernel[2 * i + 1];
+                sum += previous[first + i] * kernel[2 * i] + current[first + i] * kernel[2 * i + 1];
             }
-            context[static_cast<size_t>(out)] = static_cast<float>(std::max(sum, 0.0));
+            context[static_cast<size_t>(out)] = std::max(sum, 0.0f);
         }
         state.predicted = context;
         state.token = token_id;
         const int64_t out_dim = model.hp.joiner_dim;
-        const float * weight = model.decoder.decoder_proj_w.data();
-        const float * bias = model.decoder.decoder_proj_b.data();
         state.projected.resize(static_cast<size_t>(out_dim));
-        for (int64_t out = 0; out < out_dim; ++out) {
-            const float * row = weight + out * dim;
-            double sum = bias[out];
-            for (int64_t in = 0; in < dim; ++in) {
-                sum += static_cast<double>(row[in]) * context[static_cast<size_t>(in)];
-            }
-            state.projected[static_cast<size_t>(out)] = static_cast<float>(sum);
-        }
+        matvec_add(model.decoder.decoder_proj_w.data(), model.decoder.decoder_proj_b.data(),
+                   context.data(), static_cast<int>(out_dim), static_cast<int>(dim),
+                   state.projected.data());
     }
 
-    // Fills logits for every vocabulary entry; returns false on non-finite scores.
+    // Fills allowed_logits for every allowed token; returns false on non-finite scores.
     bool joint(const float * encoder_frame, const std::vector<float> & projected) {
         const int64_t jdim = model.hp.joiner_dim;
         for (int64_t i = 0; i < jdim; ++i) {
             combined[static_cast<size_t>(i)] =
                 std::tanh(encoder_frame[i] + projected[static_cast<size_t>(i)]);
         }
-        const int64_t vocab = model.hp.vocab_size;
-        const float * weight = model.decoder.joiner_w.data();
-        const float * bias = model.decoder.joiner_b.data();
-        for (int64_t token = 0; token < vocab; ++token) {
-            const float * row = weight + token * jdim;
-            double sum = bias[token];
-            for (int64_t i = 0; i < jdim; ++i) {
-                sum += static_cast<double>(row[i]) * combined[static_cast<size_t>(i)];
-            }
-            const float value = static_cast<float>(sum);
-            if (!std::isfinite(value)) {
+        const int n_allowed = static_cast<int>(allowed.size());
+        matvec_add(allowed_w.data(), allowed_b.data(), combined.data(), n_allowed,
+                   static_cast<int>(jdim), allowed_logits.data());
+        for (int i = 0; i < n_allowed; ++i) {
+            if (!std::isfinite(allowed_logits[static_cast<size_t>(i)])) {
                 return false;
             }
-            logits[static_cast<size_t>(token)] = value;
         }
         return true;
     }
@@ -198,11 +241,11 @@ bool decode_greedy(const TinyAsrModel & model, DecoderRunner & runner, const std
         }
         int32_t label = -1;
         float best = -std::numeric_limits<float>::infinity();
-        for (const int32_t id : runner.allowed) {
-            const float score = runner.logits[static_cast<size_t>(id)];
+        for (size_t i = 0; i < runner.allowed.size(); ++i) {
+            const float score = runner.allowed_logits[i];
             if (score > best) {
                 best = score;
-                label = id;
+                label = runner.allowed[i];
             }
         }
         // No duration head: blank advances one frame, a label stays at its frame.
@@ -315,8 +358,8 @@ bool decode_beam(const TinyAsrModel & model, DecoderRunner & runner, const std::
                 return false;
             }
             tokens.clear();
-            for (const int32_t id : runner.allowed) {
-                tokens.emplace_back(runner.logits[static_cast<size_t>(id)], id);
+            for (size_t i = 0; i < runner.allowed.size(); ++i) {
+                tokens.emplace_back(runner.allowed_logits[i], runner.allowed[i]);
             }
             double max_score = -std::numeric_limits<double>::infinity();
             for (const auto & item : tokens) {

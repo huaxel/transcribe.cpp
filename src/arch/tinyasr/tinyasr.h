@@ -98,7 +98,6 @@ struct TinyAsrConstant {
 struct TinyAsrSession final : public transcribe_session {
     std::vector<float>          mel;  // [frames, kMels] time-major
     std::vector<TinyAsrConstant> constants;
-    std::vector<float>          enc_values;     // [frames, encoder_dim]
     std::vector<float>          enc_projected;  // [frames, joiner_dim]
     int32_t                     enc_frames = 0;
     ggml_tensor *               lang_in = nullptr;
