@@ -144,6 +144,11 @@ add_library(transcribe
     arch/gigaam/encoder.cpp
     arch/gigaam/decoder.cpp
     arch/gigaam/mel.cpp
+    arch/tinyasr/model.cpp
+    arch/tinyasr/weights.cpp
+    arch/tinyasr/fbank.cpp
+    arch/tinyasr/encoder.cpp
+    arch/tinyasr/decoder.cpp
     arch/granite/model.cpp
     arch/granite/diarize.cpp
     arch/granite/capabilities.cpp
