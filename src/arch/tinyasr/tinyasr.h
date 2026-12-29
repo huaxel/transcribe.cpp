@@ -4,6 +4,11 @@
 // stateless predictor, and a joiner into a GGUF whose general.architecture
 // is "audiocpp". Config and vocabulary are embedded JSON files rather than
 // GGUF KVs; this family reads them directly.
+//
+// Ported from audio.cpp's TinyASR implementation
+// (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI LLC,
+// Apache-2.0). The upstream TinyASR sources were also consulted while
+// porting; this is not a clean-room implementation.
 
 #pragma once
 
@@ -28,6 +33,11 @@ namespace transcribe::tinyasr {
 
 constexpr int32_t kSampleRate = 16000;
 constexpr int32_t kMels      = 80;
+// The encoder's attention cost grows quadratically with length. One 30 s
+// window keeps long recordings bounded; callers split longer audio at a
+// quiet point, as Hex does for Whisper.
+constexpr int32_t kMaxAudioMs      = 30000;
+constexpr int32_t kMaxAudioSamples = kMaxAudioMs * kSampleRate / 1000;
 
 struct TinyAsrHParams {
     std::vector<std::string> languages;

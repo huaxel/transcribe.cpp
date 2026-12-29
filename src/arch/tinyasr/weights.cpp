@@ -5,6 +5,11 @@
 // constants (position projections, log scales, convolution chunk scales,
 // downsampling logits, language embeddings) and the quantized decoder
 // matrices are converted to F32 here.
+//
+// Ported from audio.cpp's TinyASR implementation
+// (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI LLC,
+// Apache-2.0). The upstream TinyASR sources were also consulted while
+// porting; this is not a clean-room implementation.
 
 #include "tinyasr.h"
 
@@ -15,9 +20,11 @@
 #include "transcribe-meta.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -158,7 +165,14 @@ bool parse_i32(const std::string & json, const char * key, int32_t & out) {
     if (p == start) {
         return false;
     }
-    out = static_cast<int32_t>(std::strtol(json.substr(start, p - start).c_str(), nullptr, 10));
+    errno = 0;
+    char * end = nullptr;
+    const long long value = std::strtoll(json.substr(start, p - start).c_str(), &end, 10);
+    if (errno != 0 || end == nullptr || *end != '\0' ||
+        value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    out = static_cast<int32_t>(value);
     return true;
 }
 
@@ -185,7 +199,14 @@ bool parse_i32_array(const std::string & json, const char * key, std::vector<int
         if (p == start) {
             return false;
         }
-        out.push_back(static_cast<int32_t>(std::strtol(json.substr(start, p - start).c_str(), nullptr, 10)));
+        errno = 0;
+        char * end = nullptr;
+        const long long value = std::strtoll(json.substr(start, p - start).c_str(), &end, 10);
+        if (errno != 0 || end == nullptr || *end != '\0' ||
+            value < std::numeric_limits<int32_t>::min() || value > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+        out.push_back(static_cast<int32_t>(value));
         skip_ws(json, p);
         if (p < json.size() && json[p] == ',') {
             ++p;
@@ -335,6 +356,155 @@ bool tensor_f32(const TinyAsrModel & model, const char * name, std::vector<float
     return true;
 }
 
+bool expect_tensor(const TinyAsrModel & model, const std::string & name,
+                   std::initializer_list<int64_t> dims) {
+    ggml_tensor * t = ggml_get_tensor(model.ctx_meta, name.c_str());
+    if (t == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: missing tensor %s", name.c_str());
+        return false;
+    }
+    size_t i = 0;
+    for (const int64_t want : dims) {
+        if (i >= GGML_MAX_DIMS || t->ne[i] != want) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: tensor %s has wrong shape", name.c_str());
+            return false;
+        }
+        ++i;
+    }
+    for (; i < GGML_MAX_DIMS; ++i) {
+        if (t->ne[i] != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: tensor %s has wrong shape", name.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_tinyasr_tensors(const TinyAsrModel & model) {
+    const TinyAsrHParams & hp = model.hp;
+    const int64_t edim0 = hp.encoder_dims.front();
+    const int64_t n_langs = static_cast<int64_t>(hp.languages.size());
+    bool ok = true;
+    const auto require = [&](const std::string & name, std::initializer_list<int64_t> dims) {
+        ok = expect_tensor(model, name, dims) && ok;
+    };
+
+    require("encoder_embed.conv.0.weight", {3, 3, 1, 8});
+    require("encoder_embed.conv.0.bias", {8});
+    require("encoder_embed.conv.4.weight", {3, 3, 8, 32});
+    require("encoder_embed.conv.4.bias", {32});
+    require("encoder_embed.conv.7.weight", {3, 3, 32, 128});
+    require("encoder_embed.conv.7.bias", {128});
+    require("encoder_embed.convnext.depthwise_conv.weight", {7, 7, 1, 128});
+    require("encoder_embed.convnext.depthwise_conv.bias", {128});
+    require("encoder_embed.convnext.pointwise_conv1.weight", {128, 384});
+    require("encoder_embed.convnext.pointwise_conv1.bias", {384});
+    require("encoder_embed.convnext.pointwise_conv2.weight", {384, 128});
+    require("encoder_embed.convnext.pointwise_conv2.bias", {128});
+    require("encoder_embed.out.weight", {2432, edim0});
+    require("encoder_embed.out.bias", {edim0});
+    require("encoder_embed.out_norm.bias", {edim0});
+    require("encoder_embed.out_norm.log_scale", {1});
+
+    if (ok) {
+        ggml_tensor * lang = ggml_get_tensor(model.ctx_meta, "lang_embed.weight");
+        if (lang == nullptr || lang->ne[0] != edim0 || lang->ne[1] < n_langs ||
+            lang->ne[2] != 1 || lang->ne[3] != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: lang_embed.weight has wrong shape");
+            ok = false;
+        }
+    }
+
+    int64_t max_encoder_dim = 0;
+    for (size_t stack = 0; stack < hp.encoder_dims.size(); ++stack) {
+        const int64_t dim = hp.encoder_dims[stack];
+        const int64_t factor = hp.downsampling_factors[stack];
+        max_encoder_dim = std::max(max_encoder_dim, dim);
+        const std::string stack_prefix = "encoder." + std::to_string(stack);
+        if (factor > 1) {
+            require(stack_prefix + ".downsample.bias", {factor});
+            require(stack_prefix + ".out_combiner.bypass_scale", {dim});
+        }
+        const int64_t heads = hp.num_heads[stack];
+        const int64_t qdim = hp.query_head_dims[stack];
+        const int64_t vdim = hp.value_head_dims[stack];
+        const int64_t pdim = hp.pos_head_dims[stack];
+        const int64_t kernel = hp.cnn_module_kernels[stack];
+        const int64_t query_channels = heads * qdim;
+        const int64_t value_channels = heads * vdim;
+        const int64_t position_channels = heads * pdim;
+        for (int64_t layer = 0; layer < hp.num_encoder_layers[stack]; ++layer) {
+            const std::string prefix = stack_prefix + ".layer." + std::to_string(layer);
+            require(prefix + ".bypass.bypass_scale", {dim});
+            require(prefix + ".bypass_mid.bypass_scale", {dim});
+
+            require(prefix + ".self_attn_weights.in_proj.weight",
+                    {dim, 2 * query_channels + position_channels});
+            require(prefix + ".self_attn_weights.in_proj.bias", {2 * query_channels + position_channels});
+            require(prefix + ".self_attn_weights.linear_pos.weight", {hp.pos_dim, position_channels});
+            for (const char * which : {"1", "2"}) {
+                const std::string attn = prefix + ".self_attn" + which;
+                require(attn + ".in_proj.weight", {dim, value_channels});
+                require(attn + ".in_proj.bias", {value_channels});
+                require(attn + ".out_proj.weight", {value_channels, dim});
+                require(attn + ".out_proj.bias", {dim});
+            }
+            for (const char * which : {"1", "2", "3"}) {
+                const std::string ff = prefix + ".feed_forward" + which;
+                ggml_tensor * in = ggml_get_tensor(model.ctx_meta, (ff + ".in_proj.weight").c_str());
+                if (in == nullptr || in->ne[0] != dim || in->ne[1] <= 0 ||
+                    in->ne[2] != 1 || in->ne[3] != 1) {
+                    log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: feed_forward%s has wrong shape", which);
+                    ok = false;
+                } else {
+                    require(ff + ".in_proj.bias", {in->ne[1]});
+                    require(ff + ".out_proj.weight", {in->ne[1], dim});
+                    require(ff + ".out_proj.bias", {dim});
+                }
+            }
+
+            ggml_tensor * nonlin_in =
+                ggml_get_tensor(model.ctx_meta, (prefix + ".nonlin_attention.in_proj.weight").c_str());
+            if (nonlin_in == nullptr || nonlin_in->ne[0] != dim || nonlin_in->ne[1] <= 0 ||
+                nonlin_in->ne[1] % 3 != 0 || nonlin_in->ne[2] != 1 || nonlin_in->ne[3] != 1) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: nonlin_attention has wrong shape");
+                ok = false;
+            } else {
+                const int64_t hidden = nonlin_in->ne[1] / 3;
+                require(prefix + ".nonlin_attention.in_proj.bias", {3 * hidden});
+                require(prefix + ".nonlin_attention.out_proj.weight", {hidden, dim});
+                require(prefix + ".nonlin_attention.out_proj.bias", {dim});
+            }
+
+            for (const char * which : {"1", "2"}) {
+                const std::string conv = prefix + ".conv_module" + which;
+                require(conv + ".in_proj.weight", {dim, 2 * dim});
+                require(conv + ".in_proj.bias", {2 * dim});
+                require(conv + ".causal_conv.weight", {kernel / 2 + 1, 1, dim});
+                require(conv + ".causal_conv.bias", {dim});
+                require(conv + ".chunkwise_conv.weight", {kernel, 1, dim});
+                require(conv + ".chunkwise_conv.bias", {dim});
+                require(conv + ".chunkwise_conv_scale", {kernel, dim, 2});
+                require(conv + ".out_proj.weight", {dim, dim});
+                require(conv + ".out_proj.bias", {dim});
+            }
+            require(prefix + ".norm.bias", {dim});
+            require(prefix + ".norm.log_scale", {1});
+        }
+    }
+
+    require("encoder.downsample_output.bias", {2});
+    require("joiner.encoder_proj.weight", {max_encoder_dim, hp.joiner_dim});
+    require("joiner.encoder_proj.bias", {hp.joiner_dim});
+    require("decoder.embedding.weight", {hp.decoder_dim, hp.vocab_size});
+    require("decoder.conv.weight", {2, hp.decoder_dim / 128, hp.decoder_dim});
+    require("joiner.decoder_proj.weight", {hp.decoder_dim, hp.joiner_dim});
+    require("joiner.decoder_proj.bias", {hp.joiner_dim});
+    require("joiner.output_linear.weight", {hp.joiner_dim, hp.vocab_size});
+    require("joiner.output_linear.bias", {hp.vocab_size});
+    return ok;
+}
+
 }  // namespace
 
 transcribe_status read_tinyasr_header(const gguf_context * gguf, TinyAsrHParams & hp,
@@ -384,13 +554,22 @@ transcribe_status read_tinyasr_header(const gguf_context * gguf, TinyAsrHParams 
         return TRANSCRIBE_ERR_GGUF;
     }
     const size_t stacks = hp.num_encoder_layers.size();
+    const auto positive = [](const std::vector<int32_t> & values) {
+        return std::all_of(values.begin(), values.end(), [](int32_t value) { return value > 0; });
+    };
     if (stacks == 0 || hp.downsampling_factors.size() != stacks || hp.encoder_dims.size() != stacks ||
         hp.num_heads.size() != stacks || hp.query_head_dims.size() != stacks || hp.value_head_dims.size() != stacks ||
         hp.pos_head_dims.size() != stacks || hp.cnn_module_kernels.size() != stacks || hp.context_size != 2 ||
-        hp.blank_id < 0 || hp.vocab_size < hp.shared_tokens || hp.tokens_per_language <= 0 ||
+        hp.languages.empty() || hp.shared_tokens <= hp.blank_id || hp.blank_id < 0 ||
+        hp.vocab_size < hp.shared_tokens || hp.tokens_per_language <= 0 || hp.decoder_dim <= 0 ||
+        hp.joiner_dim <= 0 || hp.pos_dim <= 0 || hp.decoder_dim % 128 != 0 ||
         (hp.vocab_size - hp.shared_tokens) % hp.tokens_per_language != 0 ||
-        (hp.vocab_size - hp.shared_tokens) / hp.tokens_per_language != static_cast<int32_t>(hp.languages.size()) ||
-        hp.encoder_dims.front() <= 0 || hp.pos_dim <= 0) {
+        (hp.vocab_size - hp.shared_tokens) / hp.tokens_per_language !=
+            static_cast<int32_t>(hp.languages.size()) ||
+        hp.downsampling_factors.front() != 1 || !positive(hp.num_encoder_layers) ||
+        !positive(hp.downsampling_factors) || !positive(hp.encoder_dims) || !positive(hp.num_heads) ||
+        !positive(hp.query_head_dims) || !positive(hp.value_head_dims) || !positive(hp.pos_head_dims) ||
+        !positive(hp.cnn_module_kernels)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: inconsistent configuration");
         return TRANSCRIBE_ERR_GGUF;
     }
@@ -418,10 +597,14 @@ void apply_tinyasr_invariants(transcribe_model & model) {
     model.caps.supports_translate = false;
     model.caps.supports_streaming = false;
     model.caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_TOKEN;
+    model.caps.max_audio_ms = kMaxAudioMs;
     set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
 }
 
 transcribe_status fill_tinyasr_host(TinyAsrModel & model) {
+    if (!validate_tinyasr_tensors(model)) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
     // Decoder matrices are quantized; copy them to F32 once.
     if (!tensor_f32(model, "decoder.embedding.weight", model.decoder.embedding) ||
         !tensor_f32(model, "decoder.conv.weight", model.decoder.context_kernel) ||

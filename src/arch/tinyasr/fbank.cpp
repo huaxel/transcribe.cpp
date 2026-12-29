@@ -3,6 +3,11 @@
 // Mirrors audio.cpp's zipformer_fbank: Kaldi snip_edges=false framing,
 // mean removal + 0.97 pre-emphasis, Povey window, 512-point FFT, 20..7600 Hz
 // triangular mel filters (1127*ln(1+hz/700)), log(max(energy, FLT_EPSILON)).
+//
+// Ported from audio.cpp's TinyASR implementation
+// (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI LLC,
+// Apache-2.0). The upstream TinyASR sources were also consulted while
+// porting; this is not a clean-room implementation.
 
 #include "tinyasr.h"
 

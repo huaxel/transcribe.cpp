@@ -24,6 +24,13 @@ pinned artifact handling and F32 conversion. Its license text is
 It is not linked into native binaries. Model-weight attribution and licenses
 are separate; see [`docs/models/phonon-2.md`](docs/models/phonon-2.md).
 
+The TinyASR family in `src/arch/tinyasr/` is ported from audio.cpp's TinyASR
+implementation (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI
+LLC, Apache-2.0). The upstream TinyASR sources were also consulted while
+porting, so this port is not a clean-room implementation; review its licensing
+before redistribution. TinyASR model weights are separately licensed
+(GPL-3.0-or-later); see the model cards in Hex's `THIRD_PARTY_NOTICES.md`.
+
 ---
 
 ## ggml
