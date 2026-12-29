@@ -76,6 +76,19 @@ struct TinyAsrHostDecoder {
     std::vector<float> decoder_proj_b;  // [joiner_dim]
     std::vector<float> joiner_w;        // [vocab, joiner_dim]
     std::vector<float> joiner_b;        // [vocab]
+    // Optional branches present in the larger packs.
+    bool has_lstm = false;
+    std::vector<float> lstm_w_ih;       // [4*decoder_dim, decoder_dim]
+    std::vector<float> lstm_w_hh;       // [4*decoder_dim, decoder_dim]
+    std::vector<float> lstm_b_ih;       // [4*decoder_dim]
+    std::vector<float> lstm_b_hh;       // [4*decoder_dim]
+    std::vector<float> lstm_proj;       // [decoder_dim, decoder_dim]
+    float lstm_gate_m = 0.0f;
+    bool has_duration = false;
+    std::vector<float> duration_w;      // [5, joiner_dim]
+    std::vector<float> duration_b;      // [5]
+    bool has_lang_dec = false;
+    std::vector<float> lang_dec;        // [languages, decoder_dim]
 };
 
 struct TinyAsrModel final : public transcribe_model {

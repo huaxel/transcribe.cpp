@@ -502,6 +502,29 @@ bool validate_tinyasr_tensors(const TinyAsrModel & model) {
     require("joiner.decoder_proj.bias", {hp.joiner_dim});
     require("joiner.output_linear.weight", {hp.joiner_dim, hp.vocab_size});
     require("joiner.output_linear.bias", {hp.vocab_size});
+    const bool has_lstm = ggml_get_tensor(model.ctx_meta, "decoder.lstm.weight_ih_l0") != nullptr;
+    if (has_lstm) {
+        require("decoder.lstm.weight_ih_l0", {hp.decoder_dim, 4 * hp.decoder_dim});
+        require("decoder.lstm.weight_hh_l0", {hp.decoder_dim, 4 * hp.decoder_dim});
+        require("decoder.lstm.bias_ih_l0", {4 * hp.decoder_dim});
+        require("decoder.lstm.bias_hh_l0", {4 * hp.decoder_dim});
+        require("decoder.lstm_proj.weight", {hp.decoder_dim, hp.decoder_dim});
+        require("decoder.lstm_gate_m.g", {1});
+    }
+    const bool has_duration = ggml_get_tensor(model.ctx_meta, "joiner.duration_linear.weight") != nullptr;
+    if (has_duration) {
+        require("joiner.duration_linear.weight", {hp.joiner_dim, 5});
+        require("joiner.duration_linear.bias", {5});
+    }
+    const bool has_lang_dec = ggml_get_tensor(model.ctx_meta, "lang_dec.weight") != nullptr;
+    if (has_lang_dec) {
+        ggml_tensor * lang_dec = ggml_get_tensor(model.ctx_meta, "lang_dec.weight");
+        if (lang_dec == nullptr || lang_dec->ne[0] != hp.decoder_dim ||
+            lang_dec->ne[1] < n_langs || lang_dec->ne[2] != 1 || lang_dec->ne[3] != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: lang_dec.weight has wrong shape");
+            ok = false;
+        }
+    }
     return ok;
 }
 
@@ -625,6 +648,45 @@ transcribe_status fill_tinyasr_host(TinyAsrModel & model) {
         model.decoder.joiner_w.size() != vocab * jdim || model.decoder.joiner_b.size() != vocab) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: decoder tensor sizes do not match config");
         return TRANSCRIBE_ERR_GGUF;
+    }
+    if (ggml_get_tensor(model.ctx_meta, "decoder.lstm.weight_ih_l0") != nullptr) {
+        std::vector<float> gate;
+        if (!tensor_f32(model, "decoder.lstm.weight_ih_l0", model.decoder.lstm_w_ih) ||
+            !tensor_f32(model, "decoder.lstm.weight_hh_l0", model.decoder.lstm_w_hh) ||
+            !tensor_f32(model, "decoder.lstm.bias_ih_l0", model.decoder.lstm_b_ih) ||
+            !tensor_f32(model, "decoder.lstm.bias_hh_l0", model.decoder.lstm_b_hh) ||
+            !tensor_f32(model, "decoder.lstm_proj.weight", model.decoder.lstm_proj) ||
+            !tensor_f32(model, "decoder.lstm_gate_m.g", gate) || gate.size() != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: could not read recurrent decoder tensors");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        if (model.decoder.lstm_w_ih.size() != 4 * ddim * ddim ||
+            model.decoder.lstm_w_hh.size() != 4 * ddim * ddim ||
+            model.decoder.lstm_b_ih.size() != 4 * ddim ||
+            model.decoder.lstm_b_hh.size() != 4 * ddim ||
+            model.decoder.lstm_proj.size() != ddim * ddim) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: recurrent decoder tensor sizes do not match config");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        model.decoder.lstm_gate_m = gate[0];
+        model.decoder.has_lstm = true;
+    }
+    if (ggml_get_tensor(model.ctx_meta, "joiner.duration_linear.weight") != nullptr) {
+        if (!tensor_f32(model, "joiner.duration_linear.weight", model.decoder.duration_w) ||
+            !tensor_f32(model, "joiner.duration_linear.bias", model.decoder.duration_b) ||
+            model.decoder.duration_w.size() != 5 * jdim || model.decoder.duration_b.size() != 5) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: could not read duration tensors");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        model.decoder.has_duration = true;
+    }
+    if (ggml_get_tensor(model.ctx_meta, "lang_dec.weight") != nullptr) {
+        if (!tensor_f32(model, "lang_dec.weight", model.decoder.lang_dec) ||
+            model.decoder.lang_dec.size() < model.hp.languages.size() * ddim) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: could not read decoder language embeddings");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        model.decoder.has_lang_dec = true;
     }
 
     // Small host constants needed by the graph builder and language table.
