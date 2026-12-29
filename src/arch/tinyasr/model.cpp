@@ -148,7 +148,12 @@ int32_t resolve_language(const TinyAsrModel & model, const char * language) {
         }
     }
     for (size_t i = 0; i < model.hp.languages.size(); ++i) {
-        if (model.hp.languages[i] == language || model.hp.languages[i] == base) {
+        if (model.hp.languages[i] == language) {
+            return static_cast<int32_t>(i);
+        }
+    }
+    for (size_t i = 0; i < model.hp.languages.size(); ++i) {
+        if (model.hp.languages[i] == base) {
             return static_cast<int32_t>(i);
         }
     }

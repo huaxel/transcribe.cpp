@@ -380,8 +380,141 @@ bool expect_tensor(const TinyAsrModel & model, const std::string & name,
     return true;
 }
 
+bool validate_zapformer_tensors(const TinyAsrModel & model) {
+    const TinyAsrHParams & hp = model.hp;
+    const int64_t edim0 = hp.encoder_dims.front();
+    const int64_t n_langs = static_cast<int64_t>(hp.languages.size());
+    bool ok = true;
+    const auto require = [&](const std::string & name, std::initializer_list<int64_t> dims) {
+        ok = expect_tensor(model, name, dims) && ok;
+    };
+
+    require("encoder_embed.conv.0.weight", {3, 3, 1, 16});
+    require("encoder_embed.conv.0.bias", {16});
+    require("encoder_embed.conv.3.weight", {3, 3, 16, 64});
+    require("encoder_embed.conv.3.bias", {64});
+    require("encoder_embed.conv.5.weight", {3, 3, 64, 128});
+    require("encoder_embed.conv.5.bias", {128});
+    require("encoder_embed.convnext.depthwise_conv.weight", {7, 7, 1, 128});
+    require("encoder_embed.convnext.depthwise_conv.bias", {128});
+    require("encoder_embed.convnext.pointwise_conv1.weight", {128, 384});
+    require("encoder_embed.convnext.pointwise_conv1.bias", {384});
+    require("encoder_embed.convnext.pointwise_conv2.weight", {384, 128});
+    require("encoder_embed.convnext.pointwise_conv2.bias", {128});
+    require("encoder_embed.out.weight", {2432, edim0});
+    require("encoder_embed.out.bias", {edim0});
+    require("encoder.out_norm.scale", {1});
+    require("encoder.out_norm.eps", {1});
+
+    if (ok) {
+        ggml_tensor * lang = ggml_get_tensor(model.ctx_meta, "lang_embed.weight");
+        if (lang == nullptr || lang->ne[0] != edim0 || lang->ne[1] < n_langs ||
+            lang->ne[2] != 1 || lang->ne[3] != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: lang_embed.weight has wrong shape");
+            ok = false;
+        }
+    }
+
+    int64_t max_encoder_dim = 0;
+    for (size_t stack = 0; stack < hp.encoder_dims.size(); ++stack) {
+        const int64_t dim = hp.encoder_dims[stack];
+        const int64_t factor = hp.downsampling_factors[stack];
+        const int64_t full_dim = edim0 * factor;
+        max_encoder_dim = std::max(max_encoder_dim, dim);
+        const std::string stack_prefix = "encoder." + std::to_string(stack);
+        require(stack_prefix + ".proj.weight", {full_dim, dim});
+        require(stack_prefix + ".proj_t.weight", {dim, full_dim});
+        require(stack_prefix + ".input_scale", {1});
+        require(stack_prefix + ".residual_scales", {hp.num_encoder_layers[stack] + 1});
+        const int64_t heads = hp.num_heads[stack];
+        const int64_t qdim = hp.query_head_dims[stack];
+        const int64_t vdim = hp.value_head_dims[stack];
+        const int64_t pdim = hp.pos_head_dims[stack];
+        const int64_t kernel = hp.cnn_module_kernels[stack];
+        const int64_t qkp_channels = heads * (2 * qdim + pdim);
+        const int64_t value_channels = heads * vdim;
+        for (int64_t layer = 0; layer < hp.num_encoder_layers[stack]; ++layer) {
+            const std::string prefix = stack_prefix + ".layer." + std::to_string(layer);
+            require(prefix + ".self_attn.in_norm.scale", {1});
+            require(prefix + ".self_attn.in_norm.eps", {1});
+            require(prefix + ".self_attn.qkp_in_proj.weight", {dim, qkp_channels});
+            require(prefix + ".self_attn.qkp_in_proj.bias", {qkp_channels});
+            require(prefix + ".self_attn.rel_pos.weight", {128, pdim, heads});
+            require(prefix + ".self_attn.vg_in_proj.weight", {dim, 3 * value_channels});
+            require(prefix + ".self_attn.vg_in_proj.bias", {3 * value_channels});
+            require(prefix + ".self_attn.weighted_mean.weights", {value_channels});
+            require(prefix + ".self_attn.out_proj.weight", {value_channels, dim});
+            require(prefix + ".self_attn.out_proj.bias", {dim});
+            for (const char * which : {"1", "2"}) {
+                if (kernel == 0 && std::strcmp(which, "2") == 0) {
+                    continue;
+                }
+                const std::string ff = prefix + ".feed_forward" + which;
+                ggml_tensor * in = ggml_get_tensor(model.ctx_meta, (ff + ".in_proj.weight").c_str());
+                if (in == nullptr || in->ne[0] != dim || in->ne[1] <= 0 ||
+                    in->ne[2] != 1 || in->ne[3] != 1) {
+                    log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: feed_forward%s has wrong shape", which);
+                    ok = false;
+                } else {
+                    require(ff + ".in_proj.bias", {in->ne[1]});
+                    require(ff + ".out_proj.weight", {in->ne[1], dim});
+                    require(ff + ".out_proj.bias", {dim});
+                }
+            }
+            if (kernel > 0) {
+                const std::string conv = prefix + ".conv_module";
+                require(conv + ".in_proj.weight", {dim, 2 * dim});
+                require(conv + ".in_proj.bias", {2 * dim});
+                require(conv + ".depthwise_conv.weight", {kernel, 1, dim});
+                require(conv + ".weighted_mean.weights", {dim});
+                require(conv + ".out_proj.weight", {dim, dim});
+                require(conv + ".out_proj.bias", {dim});
+            }
+            require(prefix + ".norm.scale", {1});
+            require(prefix + ".norm.offset", {1});
+            require(prefix + ".norm.ballast_rms", {1});
+            require(prefix + ".norm.ballast_frames", {1});
+        }
+    }
+
+    const int64_t k2 = hp.dec_conv2_k;
+    const int64_t k1 = k2 > 1 ? hp.context_size - (k2 - 1) : hp.context_size;
+    require("joiner.encoder_proj.weight", {max_encoder_dim, hp.joiner_dim});
+    require("joiner.encoder_proj.bias", {hp.joiner_dim});
+    require("decoder.embedding.weight", {hp.decoder_dim, hp.vocab_size});
+    require("decoder.conv.weight", {k1, 4, hp.decoder_dim});
+    if (k2 > 1) {
+        require("decoder.conv2_dw.weight", {k2, 1, hp.decoder_dim});
+        require("decoder.conv2_dw.bias", {hp.decoder_dim});
+        require("decoder.conv2_in.weight", {hp.decoder_dim, hp.decoder_dim});
+        require("decoder.conv2_in.bias", {hp.decoder_dim});
+        require("decoder.conv2_out.weight", {hp.decoder_dim / 2, hp.decoder_dim});
+        require("decoder.conv2_gate.g", {1});
+    }
+    require("joiner.decoder_proj.weight", {hp.decoder_dim, hp.joiner_dim});
+    require("joiner.decoder_proj.bias", {hp.joiner_dim});
+    require("joiner.output_linear.weight", {hp.joiner_dim, hp.vocab_size});
+    require("joiner.output_linear.bias", {hp.vocab_size});
+    if (ggml_get_tensor(model.ctx_meta, "joiner.duration_linear.weight") != nullptr) {
+        require("joiner.duration_linear.weight", {hp.joiner_dim, 5});
+        require("joiner.duration_linear.bias", {5});
+    }
+    if (ggml_get_tensor(model.ctx_meta, "lang_dec.weight") != nullptr) {
+        ggml_tensor * lang_dec = ggml_get_tensor(model.ctx_meta, "lang_dec.weight");
+        if (lang_dec == nullptr || lang_dec->ne[0] != hp.decoder_dim ||
+            lang_dec->ne[1] < n_langs || lang_dec->ne[2] != 1 || lang_dec->ne[3] != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: lang_dec.weight has wrong shape");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 bool validate_tinyasr_tensors(const TinyAsrModel & model) {
     const TinyAsrHParams & hp = model.hp;
+    if (hp.zapformer) {
+        return validate_zapformer_tensors(model);
+    }
     const int64_t edim0 = hp.encoder_dims.front();
     const int64_t n_langs = static_cast<int64_t>(hp.languages.size());
     bool ok = true;
@@ -555,6 +688,10 @@ transcribe_status read_tinyasr_header(const gguf_context * gguf, TinyAsrHParams 
             return TRANSCRIBE_ERR_GGUF;
         }
     }
+    if (!parse_string_array(config, "language_own", hp.language_own) ||
+        hp.language_own.size() != hp.languages.size()) {
+        hp.language_own.assign(hp.languages.size(), "");
+    }
     const char * int_keys[] = {"vocab_size", "shared_tokens", "tokens_per_language", "blank_id", "context_size",
                                "decoder_dim", "joiner_dim", "pos_dim"};
     int32_t * int_dst[] = {&hp.vocab_size, &hp.shared_tokens, &hp.tokens_per_language, &hp.blank_id,
@@ -564,6 +701,19 @@ transcribe_status read_tinyasr_header(const gguf_context * gguf, TinyAsrHParams 
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: config missing %s", int_keys[i]);
             return TRANSCRIBE_ERR_GGUF;
         }
+    }
+    int32_t optional = 0;
+    if (parse_i32(config, "zapformer_arch", optional)) {
+        hp.zapformer = optional != 0;
+    }
+    if (parse_i32(config, "output_downsampling_factor", optional)) {
+        hp.output_downsampling_factor = optional;
+    }
+    if (parse_i32(config, "dec_conv2_k", optional)) {
+        hp.dec_conv2_k = optional;
+    }
+    if (parse_i32(config, "first_block_all", optional)) {
+        hp.first_block_all = optional != 0;
     }
     if (!parse_i32_array(config, "num_encoder_layers", hp.num_encoder_layers) ||
         !parse_i32_array(config, "downsampling_factors", hp.downsampling_factors) ||
@@ -580,19 +730,39 @@ transcribe_status read_tinyasr_header(const gguf_context * gguf, TinyAsrHParams 
     const auto positive = [](const std::vector<int32_t> & values) {
         return std::all_of(values.begin(), values.end(), [](int32_t value) { return value > 0; });
     };
+    const auto non_negative = [](const std::vector<int32_t> & values) {
+        return std::all_of(values.begin(), values.end(), [](int32_t value) { return value >= 0; });
+    };
+    const bool token_blocks_ok = hp.zapformer
+        ? (hp.tokens_per_language == 0
+               ? hp.vocab_size == hp.shared_tokens
+               : hp.tokens_per_language > 0 &&
+                     (hp.vocab_size - hp.shared_tokens) % hp.tokens_per_language == 0 &&
+                     (hp.vocab_size - hp.shared_tokens) / hp.tokens_per_language ==
+                         static_cast<int32_t>(hp.languages.size()))
+        : hp.tokens_per_language > 0 &&
+              (hp.vocab_size - hp.shared_tokens) % hp.tokens_per_language == 0 &&
+              (hp.vocab_size - hp.shared_tokens) / hp.tokens_per_language ==
+                  static_cast<int32_t>(hp.languages.size());
+    const bool context_ok = hp.zapformer
+        ? hp.context_size >= 2 && hp.context_size <= 16 &&
+              (hp.dec_conv2_k <= 1 || (hp.dec_conv2_k >= 2 && hp.dec_conv2_k <= 16 &&
+                                       hp.context_size >= hp.dec_conv2_k))
+        : hp.context_size == 2 && hp.dec_conv2_k == 0;
+    const bool kernel_ok = hp.zapformer ? non_negative(hp.cnn_module_kernels) &&
+                                             hp.output_downsampling_factor >= 1 &&
+                                             hp.output_downsampling_factor <= 16
+                                       : positive(hp.cnn_module_kernels);
     if (stacks == 0 || hp.downsampling_factors.size() != stacks || hp.encoder_dims.size() != stacks ||
         hp.num_heads.size() != stacks || hp.query_head_dims.size() != stacks || hp.value_head_dims.size() != stacks ||
-        hp.pos_head_dims.size() != stacks || hp.cnn_module_kernels.size() != stacks || hp.context_size != 2 ||
+        hp.pos_head_dims.size() != stacks || hp.cnn_module_kernels.size() != stacks || !context_ok ||
         hp.languages.empty() || hp.shared_tokens <= hp.blank_id || hp.blank_id < 0 ||
-        hp.vocab_size < hp.shared_tokens || hp.tokens_per_language <= 0 || hp.decoder_dim <= 0 ||
-        hp.joiner_dim <= 0 || hp.pos_dim <= 0 || hp.decoder_dim % 128 != 0 ||
-        (hp.vocab_size - hp.shared_tokens) % hp.tokens_per_language != 0 ||
-        (hp.vocab_size - hp.shared_tokens) / hp.tokens_per_language !=
-            static_cast<int32_t>(hp.languages.size()) ||
+        hp.vocab_size < hp.shared_tokens || !token_blocks_ok || hp.decoder_dim <= 0 ||
+        hp.joiner_dim <= 0 || (!hp.zapformer && hp.pos_dim <= 0) || hp.decoder_dim % 128 != 0 ||
         hp.downsampling_factors.front() != 1 || !positive(hp.num_encoder_layers) ||
         !positive(hp.downsampling_factors) || !positive(hp.encoder_dims) || !positive(hp.num_heads) ||
         !positive(hp.query_head_dims) || !positive(hp.value_head_dims) || !positive(hp.pos_head_dims) ||
-        !positive(hp.cnn_module_kernels)) {
+        !kernel_ok) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: inconsistent configuration");
         return TRANSCRIBE_ERR_GGUF;
     }
@@ -640,14 +810,40 @@ transcribe_status fill_tinyasr_host(TinyAsrModel & model) {
     const size_t vocab = static_cast<size_t>(model.hp.vocab_size);
     const size_t ddim  = static_cast<size_t>(model.hp.decoder_dim);
     const size_t jdim  = static_cast<size_t>(model.hp.joiner_dim);
-    const size_t width = ddim / 128;
+    const size_t width = model.hp.zapformer ? 4 : ddim / 128;
+    const size_t k2 = model.hp.dec_conv2_k > 1 ? static_cast<size_t>(model.hp.dec_conv2_k) : 0;
+    const size_t k1 = k2 > 0 ? static_cast<size_t>(model.hp.context_size) - (k2 - 1)
+                             : static_cast<size_t>(model.hp.context_size);
     if (model.decoder.embedding.size() != vocab * ddim ||
-        model.decoder.context_kernel.size() != ddim * width * 2 ||
+        model.decoder.context_kernel.size() != ddim * width * k1 ||
         model.decoder.decoder_proj_w.size() != jdim * ddim ||
         model.decoder.decoder_proj_b.size() != jdim ||
         model.decoder.joiner_w.size() != vocab * jdim || model.decoder.joiner_b.size() != vocab) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: decoder tensor sizes do not match config");
         return TRANSCRIBE_ERR_GGUF;
+    }
+    if (k2 > 1) {
+        std::vector<float> gate;
+        if (!tensor_f32(model, "decoder.conv2_dw.weight", model.decoder.conv2_dw_w) ||
+            !tensor_f32(model, "decoder.conv2_dw.bias", model.decoder.conv2_dw_b) ||
+            !tensor_f32(model, "decoder.conv2_in.weight", model.decoder.conv2_in_w) ||
+            !tensor_f32(model, "decoder.conv2_in.bias", model.decoder.conv2_in_b) ||
+            !tensor_f32(model, "decoder.conv2_out.weight", model.decoder.conv2_out_w) ||
+            !tensor_f32(model, "decoder.conv2_gate.g", gate) || gate.size() != 1) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: could not read conv2 decoder tensors");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        if (model.decoder.conv2_dw_w.size() != ddim * k2 ||
+            model.decoder.conv2_dw_b.size() != ddim ||
+            model.decoder.conv2_in_w.size() != ddim * ddim ||
+            model.decoder.conv2_in_b.size() != ddim ||
+            model.decoder.conv2_out_w.size() != ddim * (ddim / 2)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: conv2 decoder tensor sizes do not match config");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        model.decoder.conv2_k = static_cast<int32_t>(k2);
+        model.decoder.conv2_gate = gate[0];
+        model.decoder.has_conv2 = true;
     }
     if (ggml_get_tensor(model.ctx_meta, "decoder.lstm.weight_ih_l0") != nullptr) {
         std::vector<float> gate;
@@ -696,7 +892,12 @@ transcribe_status fill_tinyasr_host(TinyAsrModel & model) {
         const bool host_tensor =
             name == "lang_embed.weight" || name == "encoder.downsample_output.bias" ||
             ends_with(name, ".linear_pos.weight") || ends_with(name, ".log_scale") ||
-            ends_with(name, ".chunkwise_conv_scale") || ends_with(name, ".downsample.bias");
+            ends_with(name, ".chunkwise_conv_scale") || ends_with(name, ".downsample.bias") ||
+            (model.hp.zapformer &&
+             (ends_with(name, ".scale") || ends_with(name, ".eps") || ends_with(name, ".offset") ||
+              ends_with(name, ".ballast_rms") || ends_with(name, ".ballast_frames") ||
+              ends_with(name, ".weighted_mean.weights") || ends_with(name, ".residual_scales") ||
+              ends_with(name, ".input_scale")));
         if (!host_tensor) {
             continue;
         }

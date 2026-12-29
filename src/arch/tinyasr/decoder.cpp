@@ -168,6 +168,7 @@ std::string uppercase_initial(const std::string & text) {
 
 struct PredictorState {
     int32_t token = 0;
+    std::vector<int32_t> history;
     std::vector<float> predicted;
     std::vector<float> projected;
     std::vector<float> hidden;
@@ -209,6 +210,8 @@ struct DecoderRunner {
     PredictorState reset_state() const {
         PredictorState state;
         state.token = model.hp.blank_id;
+        state.history.assign(static_cast<size_t>(std::max<int32_t>(model.hp.context_size, 2)),
+                             model.hp.blank_id);
         state.predicted.assign(static_cast<size_t>(model.hp.decoder_dim), 0.0f);
         state.projected.assign(static_cast<size_t>(model.hp.joiner_dim), 0.0f);
         if (model.decoder.has_lstm) {
@@ -224,19 +227,78 @@ struct DecoderRunner {
 
     void predict_token(PredictorState & state, int32_t token_id) {
         const int64_t dim = model.hp.decoder_dim;
-        const int64_t width = dim / kContextGroups;
+        const int64_t context_size = std::max<int32_t>(model.hp.context_size, 2);
         const float * embedding = model.decoder.embedding.data();
-        const float * previous = embedding + static_cast<size_t>(state.token) * dim;
+        if (state.history.size() != static_cast<size_t>(context_size)) {
+            state.history.assign(static_cast<size_t>(context_size), model.hp.blank_id);
+        }
+        state.history.erase(state.history.begin());
+        state.history.push_back(token_id);
         const float * current = embedding + static_cast<size_t>(token_id) * dim;
-        const float * kernel_all = model.decoder.context_kernel.data();
-        for (int64_t out = 0; out < dim; ++out) {
-            const int64_t first = out / width * width;
-            const float * kernel = kernel_all + out * width * 2;
-            float sum = 0.0f;
-            for (int64_t i = 0; i < width; ++i) {
-                sum += previous[first + i] * kernel[2 * i] + current[first + i] * kernel[2 * i + 1];
+
+        if (model.decoder.has_conv2) {
+            const int64_t k2 = model.decoder.conv2_k;
+            const int64_t k1 = context_size - (k2 - 1);
+            const float * kernel_all = model.decoder.context_kernel.data();
+            std::vector<float> h1(static_cast<size_t>(k2 * dim));
+            for (int64_t t = 0; t < k2; ++t) {
+                float * row = h1.data() + static_cast<size_t>(t * dim);
+                for (int64_t out = 0; out < dim; ++out) {
+                    const int64_t group = out / 4;
+                    const float * kernel = kernel_all + static_cast<size_t>(out * 4 * k1);
+                    float sum = 0.0f;
+                    for (int64_t i = 0; i < 4; ++i) {
+                        for (int64_t k = 0; k < k1; ++k) {
+                            const int32_t tok = state.history[static_cast<size_t>(t + k)];
+                            sum += kernel[i * k1 + k] * embedding[static_cast<size_t>(tok) * dim + group * 4 + i];
+                        }
+                    }
+                    row[out] = std::max(sum, 0.0f);
+                }
             }
-            context[static_cast<size_t>(out)] = std::max(sum, 0.0f);
+            const float * dw_w = model.decoder.conv2_dw_w.data();
+            const float * dw_b = model.decoder.conv2_dw_b.data();
+            std::vector<float> dw(static_cast<size_t>(dim));
+            for (int64_t out = 0; out < dim; ++out) {
+                float sum = dw_b[out];
+                for (int64_t t = 0; t < k2; ++t) {
+                    sum += dw_w[out * k2 + t] * h1[static_cast<size_t>(t * dim + out)];
+                }
+                dw[static_cast<size_t>(out)] = sum;
+            }
+            std::vector<float> vg(static_cast<size_t>(dim));
+            matvec_add(model.decoder.conv2_in_w.data(), model.decoder.conv2_in_b.data(), dw.data(),
+                       static_cast<int>(dim), static_cast<int>(dim), vg.data());
+            const int64_t half = dim / 2;
+            std::vector<float> mid(static_cast<size_t>(half));
+            for (int64_t j = 0; j < half; ++j) {
+                const float gate = vg[static_cast<size_t>(half + j)];
+                mid[static_cast<size_t>(j)] =
+                    vg[static_cast<size_t>(j)] * (gate / (1.0f + std::exp(-gate)));
+            }
+            std::vector<float> residual(static_cast<size_t>(dim));
+            matvec(model.decoder.conv2_out_w.data(), mid.data(), static_cast<int>(dim),
+                   static_cast<int>(half), residual.data());
+            for (int64_t out = 0; out < dim; ++out) {
+                context[static_cast<size_t>(out)] =
+                    h1[static_cast<size_t>((k2 - 1) * dim + out)] +
+                    model.decoder.conv2_gate * residual[static_cast<size_t>(out)];
+            }
+        } else {
+            const int64_t width = model.hp.zapformer ? 4 : dim / kContextGroups;
+            const float * kernel_all = model.decoder.context_kernel.data();
+            for (int64_t out = 0; out < dim; ++out) {
+                const int64_t first = out / width * width;
+                const float * kernel = kernel_all + static_cast<size_t>(out * width * context_size);
+                float sum = 0.0f;
+                for (int64_t k = 0; k < context_size; ++k) {
+                    const float * row = embedding + static_cast<size_t>(state.history[static_cast<size_t>(k)]) * dim;
+                    for (int64_t i = 0; i < width; ++i) {
+                        sum += row[first + i] * kernel[static_cast<size_t>(i * context_size + k)];
+                    }
+                }
+                context[static_cast<size_t>(out)] = std::max(sum, 0.0f);
+            }
         }
         if (model.decoder.has_lang_dec) {
             const float * language_embedding =
@@ -314,6 +376,53 @@ std::vector<int32_t> allowed_for_language(const TinyAsrModel & model, int32_t la
     const int64_t shared = model.hp.shared_tokens;
     const int64_t per = model.hp.tokens_per_language;
     const int64_t n_langs = static_cast<int64_t>(model.hp.languages.size());
+    std::vector<uint32_t> mine;
+    std::vector<uint32_t> theirs;
+    const auto own_text = [&](int64_t index) -> const std::string & {
+        static const std::string empty;
+        return index >= 0 && index < static_cast<int64_t>(model.hp.language_own.size())
+            ? model.hp.language_own[static_cast<size_t>(index)]
+            : empty;
+    };
+    try {
+        const auto add_cpts = [](const std::string & text, std::vector<uint32_t> & out) {
+            for (const uint32_t cp : transcribe::unicode::cpts_from_utf8(text)) {
+                out.push_back(cp);
+            }
+        };
+        add_cpts(own_text(language), mine);
+        for (int64_t i = 0; i < n_langs; ++i) {
+            if (i == language) {
+                continue;
+            }
+            std::vector<uint32_t> other;
+            add_cpts(own_text(i), other);
+            for (const uint32_t cp : other) {
+                if (std::find(mine.begin(), mine.end(), cp) == mine.end() &&
+                    std::find(theirs.begin(), theirs.end(), cp) == theirs.end()) {
+                    theirs.push_back(cp);
+                }
+            }
+        }
+    } catch (const std::exception &) {
+        mine.clear();
+        theirs.clear();
+    }
+    const auto script_ok = [&](int32_t id) -> bool {
+        if (theirs.empty() || id < 0 || id >= static_cast<int32_t>(model.token_piece.size())) {
+            return true;
+        }
+        try {
+            for (const uint32_t cp : transcribe::unicode::cpts_from_utf8(model.token_piece[static_cast<size_t>(id)])) {
+                if (std::find(theirs.begin(), theirs.end(), cp) != theirs.end()) {
+                    return false;
+                }
+            }
+        } catch (const std::exception &) {
+            return true;
+        }
+        return true;
+    };
     // A language with an empty token block falls back to the first block.
     const int64_t begin = shared + static_cast<int64_t>(language) * per;
     bool has_tokens = false;
@@ -329,18 +438,19 @@ std::vector<int32_t> allowed_for_language(const TinyAsrModel & model, int32_t la
     std::vector<int32_t> allowed;
     allowed.reserve(static_cast<size_t>(shared + 2 * per));
     for (int32_t id = 0; id < shared && id < model.hp.vocab_size; ++id) {
-        if (!model.banned[static_cast<size_t>(id)]) {
+        if (!model.banned[static_cast<size_t>(id)] && script_ok(id)) {
             allowed.push_back(id);
         }
     }
     for (int64_t index = 0; index < n_langs; ++index) {
-        if (index != own && model.hp.languages[static_cast<size_t>(index)] != "en") {
+        const bool first_block = model.hp.first_block_all && index == 0;
+        if (index != own && !first_block) {
             continue;
         }
         const int64_t start = shared + index * per;
         for (int64_t i = 0; i < per; ++i) {
             const int64_t id = start + i;
-            if (id >= 0 && id < model.hp.vocab_size && !model.banned[static_cast<size_t>(id)]) {
+            if (id >= 0 && id < model.hp.vocab_size && !model.banned[static_cast<size_t>(id)] && script_ok(static_cast<int32_t>(id))) {
                 allowed.push_back(static_cast<int32_t>(id));
             }
         }

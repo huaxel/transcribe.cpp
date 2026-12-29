@@ -41,6 +41,7 @@ constexpr int32_t kMaxAudioSamples = kMaxAudioMs * kSampleRate / 1000;
 
 struct TinyAsrHParams {
     std::vector<std::string> languages;
+    std::vector<std::string> language_own;
     int32_t vocab_size           = 0;
     int32_t shared_tokens        = 0;
     int32_t tokens_per_language  = 0;
@@ -49,6 +50,10 @@ struct TinyAsrHParams {
     int32_t decoder_dim          = 0;
     int32_t joiner_dim           = 0;
     int32_t pos_dim              = 0;
+    bool    zapformer            = false;
+    int32_t output_downsampling_factor = 2;
+    int32_t dec_conv2_k          = 0;
+    bool    first_block_all      = true;
     std::vector<int32_t> num_encoder_layers;
     std::vector<int32_t> downsampling_factors;
     std::vector<int32_t> encoder_dims;
@@ -89,6 +94,15 @@ struct TinyAsrHostDecoder {
     std::vector<float> duration_b;      // [5]
     bool has_lang_dec = false;
     std::vector<float> lang_dec;        // [languages, decoder_dim]
+    // Zapformer's two-stage recurrent predictor convolution.
+    bool has_conv2 = false;
+    int32_t conv2_k = 0;
+    std::vector<float> conv2_dw_w;      // [decoder_dim, conv2_k]
+    std::vector<float> conv2_dw_b;      // [decoder_dim]
+    std::vector<float> conv2_in_w;      // [decoder_dim, decoder_dim]
+    std::vector<float> conv2_in_b;      // [decoder_dim]
+    std::vector<float> conv2_out_w;     // [decoder_dim, decoder_dim/2]
+    float conv2_gate = 0.0f;
 };
 
 struct TinyAsrModel final : public transcribe_model {
@@ -140,9 +154,11 @@ void apply_tinyasr_invariants(transcribe_model & model);
 // Fbank (fbank.cpp).
 void tinyasr_fbank(const float * pcm, size_t n_samples, std::vector<float> & out, int & frames);
 
-// Encoder (encoder.cpp).
+// Encoder (encoder.cpp / zapformer.cpp).
 transcribe_status run_tinyasr_encoder(TinyAsrSession & session, TinyAsrModel & model,
                                       const float * mel, int n_frames, int32_t language);
+transcribe_status run_tinyasr_zapformer_encoder(TinyAsrSession & session, TinyAsrModel & model,
+                                               const float * mel, int n_frames, int32_t language);
 
 // Decoder (decoder.cpp).
 std::string token_text(const std::string & token);

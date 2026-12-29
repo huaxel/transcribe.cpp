@@ -487,6 +487,9 @@ struct Builder {
 
 transcribe_status run_tinyasr_encoder(TinyAsrSession & session, TinyAsrModel & model,
                                       const float * mel, int n_frames, int32_t language) {
+    if (model.hp.zapformer) {
+        return run_tinyasr_zapformer_encoder(session, model, mel, n_frames, language);
+    }
     if (n_frames < 25) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
