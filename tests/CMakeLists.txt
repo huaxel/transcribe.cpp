@@ -1811,6 +1811,21 @@ transcribe_apply_warnings(transcribe_debug_dump_unit)
 add_test(NAME transcribe_debug_dump_unit
     COMMAND transcribe_debug_dump_unit)
 
+# TinyASR text cleanup: first-letter capitalization, quote removal, and
+# dropping punctuation-only results.
+add_executable(transcribe_tinyasr_text_unit
+    tinyasr_text_unit.cpp)
+
+target_link_libraries(transcribe_tinyasr_text_unit PRIVATE transcribe ggml)
+
+target_include_directories(transcribe_tinyasr_text_unit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src)
+
+transcribe_apply_warnings(transcribe_tinyasr_text_unit)
+
+add_test(NAME transcribe_tinyasr_text_unit
+    COMMAND transcribe_tinyasr_text_unit)
+
 # -----------------------------------------------------------------------------
 # Mel frontend unit tests (precomputed window + filterbank)
 # -----------------------------------------------------------------------------

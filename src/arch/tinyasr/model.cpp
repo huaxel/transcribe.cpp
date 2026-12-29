@@ -3,6 +3,11 @@
 // general.architecture is "audiocpp"; the pack carries embedded config.json /
 // tokens.json, a Zipformer2 encoder, a stateless two-token predictor, and a
 // plain TDT transducer joiner (no duration head). Offline only.
+//
+// Ported from audio.cpp's TinyASR implementation
+// (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI LLC,
+// Apache-2.0). The upstream TinyASR sources were also consulted while
+// porting; this is not a clean-room implementation.
 
 #include "tinyasr.h"
 
@@ -82,7 +87,7 @@ transcribe_status load_header(Loader & loader, const transcribe_model_load_param
         }
     }
     m->set_language_aliases(std::move(aliases));
-    m->caps.max_audio_ms = 0;
+    m->caps.max_audio_ms = kMaxAudioMs;
     *out_model = m.release();
     return TRANSCRIBE_OK;
 }
@@ -260,6 +265,9 @@ transcribe_status run(transcribe_session * session, const float * pcm, int n_sam
                       const transcribe_run_params * params) {
     if (session == nullptr || pcm == nullptr || n_samples <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (n_samples > kMaxAudioSamples) {
+        return TRANSCRIBE_ERR_INPUT_TOO_LONG;
     }
     auto * gc = static_cast<TinyAsrSession *>(session);
     auto * gm = static_cast<TinyAsrModel *>(gc->model);

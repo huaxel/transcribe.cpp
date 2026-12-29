@@ -5,8 +5,15 @@
 // convolution over the previous two token embeddings followed by a linear
 // projection, and empty durations make this a plain transducer with at most
 // ten symbols per encoder frame.
+//
+// Decoder layout, beam search and text cleanup follow audio.cpp's TinyASR
+// implementation (https://github.com/0xShug0/audio.cpp, Copyright 2026
+// ShugoAI LLC, Apache-2.0). The upstream TinyASR sources were also consulted
+// while porting; this is not a clean-room implementation.
 
 #include "tinyasr.h"
+
+#include "transcribe-unicode.h"
 
 #if TRANSCRIBE_HAS_BLAS
 #    ifdef __APPLE__
@@ -32,6 +39,8 @@
 
 namespace transcribe::tinyasr {
 namespace {
+
+#include "uppercase.inc"
 
 constexpr int64_t kContextGroups = 128;
 constexpr int32_t kMaxSymbolsPerFrame = 10;
@@ -95,6 +104,54 @@ size_t count_piece(const std::string & text, const char * piece) {
         ++result;
     }
     return result;
+}
+
+const TinyAsrUpperEntry * find_uppercase(uint32_t cp) {
+    const auto * begin = kTinyAsrUppercase;
+    const auto * end = begin + sizeof(kTinyAsrUppercase) / sizeof(kTinyAsrUppercase[0]);
+    const auto * it = std::lower_bound(begin, end, cp,
+                                       [](const TinyAsrUpperEntry & entry, uint32_t value) {
+                                           return entry.cp < value;
+                                       });
+    return it != end && it->cp == cp ? it : nullptr;
+}
+
+bool has_letter_or_number(const std::string & text) {
+    try {
+        for (const uint32_t cp : transcribe::unicode::cpts_from_utf8(text)) {
+            const auto flags = transcribe::unicode::flags_from_cpt(cp);
+            if (flags.is_letter() || flags.is_number()) {
+                return true;
+            }
+        }
+    } catch (const std::exception &) {
+        return false;
+    }
+    return false;
+}
+
+std::string uppercase_initial(const std::string & text) {
+    if (text.empty()) {
+        return text;
+    }
+    size_t offset = 0;
+    uint32_t cp = 0;
+    try {
+        cp = transcribe::unicode::cpt_from_utf8(text, offset);
+    } catch (const std::exception &) {
+        return text;
+    }
+    const TinyAsrUpperEntry * entry = find_uppercase(cp);
+    if (entry == nullptr) {
+        return text;
+    }
+    std::string out;
+    out.reserve(text.size());
+    for (uint8_t i = 0; i < entry->len; ++i) {
+        out += transcribe::unicode::cpt_to_utf8(entry->upper[i]);
+    }
+    out.append(text.begin() + static_cast<std::ptrdiff_t>(offset), text.end());
+    return out;
 }
 
 struct PredictorState {
@@ -474,7 +531,10 @@ std::string decode_tinyasr_text(const TinyAsrModel & model, const std::vector<in
             }
         }
     }
-    return text;
+    if (!has_letter_or_number(text)) {
+        return {};
+    }
+    return uppercase_initial(text);
 }
 
 }  // namespace transcribe::tinyasr

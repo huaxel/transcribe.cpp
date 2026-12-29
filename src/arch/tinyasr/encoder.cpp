@@ -5,6 +5,11 @@
 // final 2x downsampling -> joiner.encoder_proj). Activations are kept as
 // [channels, frames] F32 matrices; attention is built per head so no custom
 // kernels are required.
+//
+// Ported from audio.cpp's TinyASR implementation
+// (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI LLC,
+// Apache-2.0). The upstream TinyASR sources were also consulted while
+// porting; this is not a clean-room implementation.
 
 #include "tinyasr.h"
 
