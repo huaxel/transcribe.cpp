@@ -74,6 +74,9 @@ extern const Arch arch;
 namespace gigaam {
 extern const Arch arch;
 }
+namespace tinyasr {
+extern const Arch arch;
+}
 
 namespace granite {
 extern const Arch arch;
@@ -128,6 +131,7 @@ const Arch * find_arch(const char * name) {
         &moonshine::arch,    &moonshine_streaming::arch,
         &sensevoice::arch,   &funasr_nano::arch,
         &gigaam::arch,       &granite::arch,
+        &tinyasr::arch,      &granite::arch,
         &granite_nar::arch,  &medasr::arch,
         &moss::arch,         &sortformer::arch,
         &granite5_ctc::arch, &ecapa_tdnn::arch,

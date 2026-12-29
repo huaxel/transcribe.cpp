@@ -1,0 +1,479 @@
+// arch/tinyasr/weights.cpp - GGUF header and host weight extraction.
+//
+// TinyASR carries config.json and tokens.json as embedded GGUF files. The
+// encoder graph reads most weights directly from ctx_meta; the small host
+// constants (position projections, log scales, convolution chunk scales,
+// downsampling logits, language embeddings) and the quantized decoder
+// matrices are converted to F32 here.
+
+#include "tinyasr.h"
+
+#include "ggml-backend.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "transcribe-log.h"
+#include "transcribe-meta.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace transcribe::tinyasr {
+namespace {
+
+bool ends_with(const std::string & value, const char * suffix) {
+    const size_t n = std::strlen(suffix);
+    return value.size() >= n && value.compare(value.size() - n, n, suffix) == 0;
+}
+
+void skip_ws(const std::string & s, size_t & p) {
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t')) {
+        ++p;
+    }
+}
+
+void append_utf8(std::string & out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool parse_json_string(const std::string & s, size_t & p, std::string & out) {
+    skip_ws(s, p);
+    if (p >= s.size() || s[p] != '"') {
+        return false;
+    }
+    ++p;
+    out.clear();
+    while (p < s.size()) {
+        const char c = s[p++];
+        if (c == '"') {
+            return true;
+        }
+        if (c != '\\') {
+            out.push_back(c);
+            continue;
+        }
+        if (p >= s.size()) {
+            return false;
+        }
+        const char e = s[p++];
+        switch (e) {
+            case'"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                if (p + 4 > s.size()) {
+                    return false;
+                }
+                auto hex = [&](char h) -> int {
+                    if (h >= '0' && h <= '9') return h - '0';
+                    if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+                    if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+                    return -1;
+                };
+                uint32_t cp = 0;
+                for (int i = 0; i < 4; ++i) {
+                    const int v = hex(s[p + i]);
+                    if (v < 0) {
+                        return false;
+                    }
+                    cp = (cp << 4) | static_cast<uint32_t>(v);
+                }
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                    uint32_t lo = 0;
+                    bool ok = true;
+                    for (int i = 0; i < 4; ++i) {
+                        const int v = hex(s[p + 2 + i]);
+                        if (v < 0) {
+                            ok = false;
+                            break;
+                        }
+                        lo = (lo << 4) | static_cast<uint32_t>(v);
+                    }
+                    if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        p += 6;
+                    }
+                }
+                append_utf8(out, cp);
+                break;
+            }
+            default: return false;
+        }
+    }
+    return false;
+}
+
+bool find_json_key(const std::string & json, const char * key, size_t & pos) {
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t at = json.find(needle);
+    if (at == std::string::npos) {
+        return false;
+    }
+    pos = at + needle.size();
+    skip_ws(json, pos);
+    if (pos >= json.size() || json[pos] != ':') {
+        return false;
+    }
+    ++pos;
+    skip_ws(json, pos);
+    return true;
+}
+
+bool parse_i32(const std::string & json, const char * key, int32_t & out) {
+    size_t p = 0;
+    if (!find_json_key(json, key, p)) {
+        return false;
+    }
+    const size_t start = p;
+    if (p < json.size() && (json[p] == '-' || json[p] == '+')) {
+        ++p;
+    }
+    while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+        ++p;
+    }
+    if (p == start) {
+        return false;
+    }
+    out = static_cast<int32_t>(std::strtol(json.substr(start, p - start).c_str(), nullptr, 10));
+    return true;
+}
+
+bool parse_i32_array(const std::string & json, const char * key, std::vector<int32_t> & out) {
+    size_t p = 0;
+    if (!find_json_key(json, key, p) || p >= json.size() || json[p] != '[') {
+        return false;
+    }
+    ++p;
+    out.clear();
+    while (true) {
+        skip_ws(json, p);
+        if (p < json.size() && json[p] == ']') {
+            ++p;
+            return true;
+        }
+        const size_t start = p;
+        if (p < json.size() && (json[p] == '-' || json[p] == '+')) {
+            ++p;
+        }
+        while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+            ++p;
+        }
+        if (p == start) {
+            return false;
+        }
+        out.push_back(static_cast<int32_t>(std::strtol(json.substr(start, p - start).c_str(), nullptr, 10)));
+        skip_ws(json, p);
+        if (p < json.size() && json[p] == ',') {
+            ++p;
+        }
+    }
+}
+
+bool parse_string_array(const std::string & json, const char * key, std::vector<std::string> & out) {
+    size_t p = 0;
+    if (!find_json_key(json, key, p) || p >= json.size() || json[p] != '[') {
+        return false;
+    }
+    ++p;
+    out.clear();
+    while (true) {
+        skip_ws(json, p);
+        if (p < json.size() && json[p] == ']') {
+            ++p;
+            return true;
+        }
+        std::string value;
+        if (!parse_json_string(json, p, value)) {
+            return false;
+        }
+        out.push_back(std::move(value));
+        skip_ws(json, p);
+        if (p < json.size() && json[p] == ',') {
+            ++p;
+        }
+    }
+}
+
+bool parse_tokens(const std::string & json, std::vector<std::string> & out) {
+    size_t p = 0;
+    skip_ws(json, p);
+    if (p >= json.size() || json[p] != '[') {
+        return false;
+    }
+    ++p;
+    out.clear();
+    while (true) {
+        skip_ws(json, p);
+        if (p < json.size() && json[p] == ']') {
+            ++p;
+            return true;
+        }
+        std::string value;
+        if (!parse_json_string(json, p, value)) {
+            return false;
+        }
+        out.push_back(std::move(value));
+        skip_ws(json, p);
+        if (p < json.size() && json[p] == ',') {
+            ++p;
+        }
+    }
+}
+
+bool read_embedded_file(const gguf_context * gguf, const char * filename, std::vector<uint8_t> & out) {
+    const int64_t names_id = gguf_find_key(gguf, "audiocpp.embedded_files.names");
+    const int64_t offs_id  = gguf_find_key(gguf, "audiocpp.embedded_files.offsets");
+    const int64_t data_id  = gguf_find_key(gguf, "audiocpp.embedded_files.data");
+    if (names_id < 0 || offs_id < 0 || data_id < 0) {
+        return false;
+    }
+    if (gguf_get_kv_type(gguf, names_id) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(gguf, names_id) != GGUF_TYPE_STRING ||
+        gguf_get_kv_type(gguf, offs_id) != GGUF_TYPE_ARRAY ||
+        gguf_get_kv_type(gguf, data_id) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(gguf, data_id) != GGUF_TYPE_UINT8) {
+        return false;
+    }
+    const size_t n_names = gguf_get_arr_n(gguf, names_id);
+    const size_t n_offs  = gguf_get_arr_n(gguf, offs_id);
+    if (n_offs != n_names + 1) {
+        return false;
+    }
+    int index = -1;
+    for (size_t i = 0; i < n_names; ++i) {
+        const char * name = gguf_get_arr_str(gguf, names_id, i);
+        if (name != nullptr && std::strcmp(name, filename) == 0) {
+            index = static_cast<int>(i);
+            break;
+        }
+    }
+    if (index < 0) {
+        return false;
+    }
+    const void * offs_ptr = gguf_get_arr_data(gguf, offs_id);
+    if (offs_ptr == nullptr) {
+        return false;
+    }
+    uint64_t begin = 0;
+    uint64_t end   = 0;
+    const gguf_type offs_type = gguf_get_arr_type(gguf, offs_id);
+    if (offs_type == GGUF_TYPE_UINT64) {
+        const auto * v = static_cast<const uint64_t *>(offs_ptr);
+        begin = v[index];
+        end   = v[index + 1];
+    } else if (offs_type == GGUF_TYPE_INT64) {
+        const auto * v = static_cast<const int64_t *>(offs_ptr);
+        begin = static_cast<uint64_t>(v[index]);
+        end   = static_cast<uint64_t>(v[index + 1]);
+    } else if (offs_type == GGUF_TYPE_UINT32) {
+        const auto * v = static_cast<const uint32_t *>(offs_ptr);
+        begin = v[index];
+        end   = v[index + 1];
+    } else if (offs_type == GGUF_TYPE_INT32) {
+        const auto * v = static_cast<const int32_t *>(offs_ptr);
+        begin = static_cast<uint64_t>(v[index]);
+        end   = static_cast<uint64_t>(v[index + 1]);
+    } else {
+        return false;
+    }
+    const size_t data_n = gguf_get_arr_n(gguf, data_id);
+    if (end < begin || end > data_n) {
+        return false;
+    }
+    const auto * data = static_cast<const uint8_t *>(gguf_get_arr_data(gguf, data_id));
+    if (data == nullptr) {
+        return false;
+    }
+    out.assign(data + begin, data + end);
+    return true;
+}
+
+bool tensor_f32(const TinyAsrModel & model, const char * name, std::vector<float> & out) {
+    ggml_tensor * t = ggml_get_tensor(model.ctx_meta, name);
+    if (t == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: missing tensor %s", name);
+        return false;
+    }
+    const int64_t n = ggml_nelements(t);
+    out.resize(static_cast<size_t>(n));
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, out.data(), 0, static_cast<size_t>(n) * sizeof(float));
+        return true;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(ggml_nbytes(t)));
+    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    const ggml_type_traits * traits = ggml_get_type_traits(t->type);
+    if (traits == nullptr || traits->to_float == nullptr) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: unsupported type %s for %s", ggml_type_name(t->type), name);
+        return false;
+    }
+    traits->to_float(raw.data(), out.data(), n);
+    return true;
+}
+
+}  // namespace
+
+transcribe_status read_tinyasr_header(const gguf_context * gguf, TinyAsrHParams & hp,
+                                      std::vector<std::string> & token_raw,
+                                      std::vector<std::string> & token_piece,
+                                      std::vector<uint8_t> & banned,
+                                      std::string & variant) {
+    if (gguf == nullptr) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    std::vector<uint8_t> config_bytes;
+    std::vector<uint8_t> tokens_bytes;
+    if (!read_embedded_file(gguf, "config.json", config_bytes) ||
+        !read_embedded_file(gguf, "tokens.json", tokens_bytes)) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: GGUF is missing embedded config.json or tokens.json");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    const std::string config(reinterpret_cast<const char *>(config_bytes.data()), config_bytes.size());
+    const std::string tokens_json(reinterpret_cast<const char *>(tokens_bytes.data()), tokens_bytes.size());
+
+    if (!parse_string_array(config, "languages", hp.languages) || hp.languages.empty()) {
+        // Fall back to general.languages if the config did not list them.
+        if (read_string_array_kv(gguf, "general.languages", hp.languages) != KvResult::Ok || hp.languages.empty()) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: config has no languages");
+            return TRANSCRIBE_ERR_GGUF;
+        }
+    }
+    const char * int_keys[] = {"vocab_size", "shared_tokens", "tokens_per_language", "blank_id", "context_size",
+                               "decoder_dim", "joiner_dim", "pos_dim"};
+    int32_t * int_dst[] = {&hp.vocab_size, &hp.shared_tokens, &hp.tokens_per_language, &hp.blank_id,
+                           &hp.context_size, &hp.decoder_dim, &hp.joiner_dim, &hp.pos_dim};
+    for (size_t i = 0; i < sizeof(int_keys) / sizeof(int_keys[0]); ++i) {
+        if (!parse_i32(config, int_keys[i], *int_dst[i])) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: config missing %s", int_keys[i]);
+            return TRANSCRIBE_ERR_GGUF;
+        }
+    }
+    if (!parse_i32_array(config, "num_encoder_layers", hp.num_encoder_layers) ||
+        !parse_i32_array(config, "downsampling_factors", hp.downsampling_factors) ||
+        !parse_i32_array(config, "encoder_dims", hp.encoder_dims) ||
+        !parse_i32_array(config, "num_heads", hp.num_heads) ||
+        !parse_i32_array(config, "query_head_dims", hp.query_head_dims) ||
+        !parse_i32_array(config, "value_head_dims", hp.value_head_dims) ||
+        !parse_i32_array(config, "pos_head_dims", hp.pos_head_dims) ||
+        !parse_i32_array(config, "cnn_module_kernels", hp.cnn_module_kernels)) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: config has an incomplete encoder description");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    const size_t stacks = hp.num_encoder_layers.size();
+    if (stacks == 0 || hp.downsampling_factors.size() != stacks || hp.encoder_dims.size() != stacks ||
+        hp.num_heads.size() != stacks || hp.query_head_dims.size() != stacks || hp.value_head_dims.size() != stacks ||
+        hp.pos_head_dims.size() != stacks || hp.cnn_module_kernels.size() != stacks || hp.context_size != 2 ||
+        hp.blank_id < 0 || hp.vocab_size < hp.shared_tokens || hp.tokens_per_language <= 0 ||
+        (hp.vocab_size - hp.shared_tokens) % hp.tokens_per_language != 0 ||
+        (hp.vocab_size - hp.shared_tokens) / hp.tokens_per_language != static_cast<int32_t>(hp.languages.size()) ||
+        hp.encoder_dims.front() <= 0 || hp.pos_dim <= 0) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: inconsistent configuration");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+
+    std::vector<std::string> tokens;
+    if (!parse_tokens(tokens_json, tokens) || static_cast<int32_t>(tokens.size()) != hp.vocab_size) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: tokens.json does not match vocab_size");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    token_raw = tokens;
+    token_piece.resize(tokens.size());
+    banned.resize(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        token_piece[i] = token_text(tokens[i]);
+        banned[i]     = token_piece[i] == "\"" ? 1 : 0;
+    }
+
+    variant = "tinyasr";
+    return TRANSCRIBE_OK;
+}
+
+void apply_tinyasr_invariants(transcribe_model & model) {
+    model.caps.native_sample_rate = kSampleRate;
+    model.caps.supports_language_detect = false;
+    model.caps.supports_translate = false;
+    model.caps.supports_streaming = false;
+    model.caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_TOKEN;
+    set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
+}
+
+transcribe_status fill_tinyasr_host(TinyAsrModel & model) {
+    // Decoder matrices are quantized; copy them to F32 once.
+    if (!tensor_f32(model, "decoder.embedding.weight", model.decoder.embedding) ||
+        !tensor_f32(model, "decoder.conv.weight", model.decoder.context_kernel) ||
+        !tensor_f32(model, "joiner.decoder_proj.weight", model.decoder.decoder_proj_w) ||
+        !tensor_f32(model, "joiner.decoder_proj.bias", model.decoder.decoder_proj_b) ||
+        !tensor_f32(model, "joiner.output_linear.weight", model.decoder.joiner_w) ||
+        !tensor_f32(model, "joiner.output_linear.bias", model.decoder.joiner_b)) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    const size_t vocab = static_cast<size_t>(model.hp.vocab_size);
+    const size_t ddim  = static_cast<size_t>(model.hp.decoder_dim);
+    const size_t jdim  = static_cast<size_t>(model.hp.joiner_dim);
+    const size_t width = ddim / 128;
+    if (model.decoder.embedding.size() != vocab * ddim ||
+        model.decoder.context_kernel.size() != ddim * width * 2 ||
+        model.decoder.decoder_proj_w.size() != jdim * ddim ||
+        model.decoder.decoder_proj_b.size() != jdim ||
+        model.decoder.joiner_w.size() != vocab * jdim || model.decoder.joiner_b.size() != vocab) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: decoder tensor sizes do not match config");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+
+    // Small host constants needed by the graph builder and language table.
+    for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_meta); t != nullptr;
+         t = ggml_get_next_tensor(model.ctx_meta, t)) {
+        const std::string name = t->name;
+        const bool host_tensor =
+            name == "lang_embed.weight" || name == "encoder.downsample_output.bias" ||
+            ends_with(name, ".linear_pos.weight") || ends_with(name, ".log_scale") ||
+            ends_with(name, ".chunkwise_conv_scale") || ends_with(name, ".downsample.bias");
+        if (!host_tensor) {
+            continue;
+        }
+        std::vector<float> values;
+        if (!tensor_f32(model, t->name, values)) {
+            return TRANSCRIBE_ERR_GGUF;
+        }
+        model.host.emplace(name, std::move(values));
+    }
+    const auto lang_it = model.host.find("lang_embed.weight");
+    if (lang_it == model.host.end()) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: missing lang_embed.weight");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    const size_t n_langs = model.hp.languages.size();
+    const size_t edim    = static_cast<size_t>(model.hp.encoder_dims.front());
+    if (lang_it->second.size() < n_langs * edim) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "tinyasr: lang_embed.weight is too small");
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    model.language_embeddings.assign(lang_it->second.begin(), lang_it->second.begin() + n_langs * edim);
+    return TRANSCRIBE_OK;
+}
+
+}  // namespace transcribe::tinyasr

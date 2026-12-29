@@ -1,0 +1,437 @@
+// arch/tinyasr/decoder.cpp - host TDT transducer decoder.
+//
+// The TinyASR pack in scope has no duration head, no recurrent predictor
+// state and no decoder language embedding: the predictor is a grouped
+// convolution over the previous two token embeddings followed by a linear
+// projection, and empty durations make this a plain transducer with at most
+// ten symbols per encoder frame.
+
+#include "tinyasr.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace transcribe::tinyasr {
+namespace {
+
+constexpr int64_t kContextGroups = 128;
+constexpr int32_t kMaxSymbolsPerFrame = 10;
+
+std::string trim_ascii(const std::string & input) {
+    size_t begin = 0;
+    size_t end = input.size();
+    auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+    while (begin < end && space(input[begin])) {
+        ++begin;
+    }
+    while (end > begin && space(input[end - 1])) {
+        --end;
+    }
+    return input.substr(begin, end - begin);
+}
+
+void erase_all(std::string & text, const char * piece) {
+    const std::string pattern(piece);
+    for (size_t at = text.find(pattern); at != std::string::npos; at = text.find(pattern, at)) {
+        text.erase(at, pattern.size());
+    }
+}
+
+size_t count_piece(const std::string & text, const char * piece) {
+    const std::string pattern(piece);
+    size_t result = 0;
+    for (size_t at = text.find(pattern); at != std::string::npos; at = text.find(pattern, at + pattern.size())) {
+        ++result;
+    }
+    return result;
+}
+
+struct PredictorState {
+    int32_t token = 0;
+    std::vector<float> predicted;
+    std::vector<float> projected;
+};
+
+struct DecoderRunner {
+    const TinyAsrModel & model;
+    const std::vector<int32_t> & allowed;
+    int32_t language = 0;
+    std::vector<float> context;
+    std::vector<float> combined;
+    std::vector<float> logits;
+
+    DecoderRunner(const TinyAsrModel & m, const std::vector<int32_t> & allowed_ids, int32_t lang)
+        : model(m), allowed(allowed_ids), language(lang) {
+        context.resize(static_cast<size_t>(m.hp.decoder_dim));
+        combined.resize(static_cast<size_t>(m.hp.joiner_dim));
+        logits.resize(static_cast<size_t>(m.hp.vocab_size));
+    }
+
+    PredictorState reset_state() const {
+        PredictorState state;
+        state.token = model.hp.blank_id;
+        state.predicted.assign(static_cast<size_t>(model.hp.decoder_dim), 0.0f);
+        state.projected.assign(static_cast<size_t>(model.hp.joiner_dim), 0.0f);
+        return state;
+    }
+
+    void predict_token(PredictorState & state, int32_t token_id) {
+        const int64_t dim = model.hp.decoder_dim;
+        const int64_t width = dim / kContextGroups;
+        const float * embedding = model.decoder.embedding.data();
+        const float * previous = embedding + static_cast<size_t>(state.token) * dim;
+        const float * current = embedding + static_cast<size_t>(token_id) * dim;
+        const float * kernel_all = model.decoder.context_kernel.data();
+        for (int64_t out = 0; out < dim; ++out) {
+            const int64_t first = out / width * width;
+            const float * kernel = kernel_all + out * width * 2;
+            double sum = 0.0;
+            for (int64_t i = 0; i < width; ++i) {
+                sum += static_cast<double>(previous[first + i]) * kernel[2 * i] +
+                       static_cast<double>(current[first + i]) * kernel[2 * i + 1];
+            }
+            context[static_cast<size_t>(out)] = static_cast<float>(std::max(sum, 0.0));
+        }
+        state.predicted = context;
+        state.token = token_id;
+        const int64_t out_dim = model.hp.joiner_dim;
+        const float * weight = model.decoder.decoder_proj_w.data();
+        const float * bias = model.decoder.decoder_proj_b.data();
+        state.projected.resize(static_cast<size_t>(out_dim));
+        for (int64_t out = 0; out < out_dim; ++out) {
+            const float * row = weight + out * dim;
+            double sum = bias[out];
+            for (int64_t in = 0; in < dim; ++in) {
+                sum += static_cast<double>(row[in]) * context[static_cast<size_t>(in)];
+            }
+            state.projected[static_cast<size_t>(out)] = static_cast<float>(sum);
+        }
+    }
+
+    // Fills logits for every vocabulary entry; returns false on non-finite scores.
+    bool joint(const float * encoder_frame, const std::vector<float> & projected) {
+        const int64_t jdim = model.hp.joiner_dim;
+        for (int64_t i = 0; i < jdim; ++i) {
+            combined[static_cast<size_t>(i)] =
+                std::tanh(encoder_frame[i] + projected[static_cast<size_t>(i)]);
+        }
+        const int64_t vocab = model.hp.vocab_size;
+        const float * weight = model.decoder.joiner_w.data();
+        const float * bias = model.decoder.joiner_b.data();
+        for (int64_t token = 0; token < vocab; ++token) {
+            const float * row = weight + token * jdim;
+            double sum = bias[token];
+            for (int64_t i = 0; i < jdim; ++i) {
+                sum += static_cast<double>(row[i]) * combined[static_cast<size_t>(i)];
+            }
+            const float value = static_cast<float>(sum);
+            if (!std::isfinite(value)) {
+                return false;
+            }
+            logits[static_cast<size_t>(token)] = value;
+        }
+        return true;
+    }
+};
+
+std::vector<int32_t> allowed_for_language(const TinyAsrModel & model, int32_t language) {
+    const int64_t shared = model.hp.shared_tokens;
+    const int64_t per = model.hp.tokens_per_language;
+    const int64_t n_langs = static_cast<int64_t>(model.hp.languages.size());
+    // A language with an empty token block falls back to the first block.
+    const int64_t begin = shared + static_cast<int64_t>(language) * per;
+    bool has_tokens = false;
+    if (begin >= 0 && begin + per <= static_cast<int64_t>(model.token_raw.size())) {
+        for (int64_t i = 0; i < per; ++i) {
+            if (model.token_raw[static_cast<size_t>(begin + i)] != "<unused>") {
+                has_tokens = true;
+                break;
+            }
+        }
+    }
+    const int64_t own = has_tokens ? language : 0;
+    std::vector<int32_t> allowed;
+    allowed.reserve(static_cast<size_t>(shared + 2 * per));
+    for (int32_t id = 0; id < shared && id < model.hp.vocab_size; ++id) {
+        if (!model.banned[static_cast<size_t>(id)]) {
+            allowed.push_back(id);
+        }
+    }
+    for (int64_t index = 0; index < n_langs; ++index) {
+        if (index != own && model.hp.languages[static_cast<size_t>(index)] != "en") {
+            continue;
+        }
+        const int64_t start = shared + index * per;
+        for (int64_t i = 0; i < per; ++i) {
+            const int64_t id = start + i;
+            if (id >= 0 && id < model.hp.vocab_size && !model.banned[static_cast<size_t>(id)]) {
+                allowed.push_back(static_cast<int32_t>(id));
+            }
+        }
+    }
+    return allowed;
+}
+
+bool decode_greedy(const TinyAsrModel & model, DecoderRunner & runner, const std::vector<float> & projected,
+                   int frames, int32_t blank, DecodedResult & out) {
+    const int64_t jdim = model.hp.joiner_dim;
+    PredictorState state = runner.reset_state();
+    runner.predict_token(state, blank);
+    int32_t best_duration = 0;
+    (void)best_duration;
+
+    int64_t time = 0;
+    int64_t last_label_time = -1;
+    int64_t labels_at_time = 0;
+    while (time < frames) {
+        const float * frame = projected.data() + static_cast<size_t>(time * jdim);
+        if (!runner.joint(frame, state.projected)) {
+            return false;
+        }
+        int32_t label = -1;
+        float best = -std::numeric_limits<float>::infinity();
+        for (const int32_t id : runner.allowed) {
+            const float score = runner.logits[static_cast<size_t>(id)];
+            if (score > best) {
+                best = score;
+                label = id;
+            }
+        }
+        // No duration head: blank advances one frame, a label stays at its frame.
+        if (label == blank) {
+            ++time;
+            continue;
+        }
+        out.tokens.push_back(label);
+        out.frames.push_back(static_cast<int32_t>(time));
+        runner.predict_token(state, label);
+        if (time == last_label_time) {
+            ++labels_at_time;
+        } else {
+            last_label_time = time;
+            labels_at_time = 1;
+        }
+        if (labels_at_time >= kMaxSymbolsPerFrame && time == last_label_time) {
+            ++time;
+        }
+    }
+    return true;
+}
+
+// Beam search ported from audio.cpp runtime/model decoder: beam over
+// (token, duration) pairs; without duration head every non-blank has
+// duration 0 and blank advances one frame.
+bool decode_beam(const TinyAsrModel & model, DecoderRunner & runner, const std::vector<float> & projected,
+                 int frames, int32_t blank, int beams, DecodedResult & out) {
+    struct Token {
+        int32_t id;
+        int32_t frame;
+        int32_t duration;
+        std::shared_ptr<const Token> previous;
+    };
+    struct Prediction {
+        std::shared_ptr<const Prediction> before;
+        int32_t token = 0;
+        bool has_state = false;
+        PredictorState state;
+    };
+    struct Hypothesis {
+        std::shared_ptr<const Token> last;
+        uint64_t text_hash = 0;
+        double score = 0.0;
+        int64_t frame = 0;
+        int64_t symbols = 0;
+        std::shared_ptr<Prediction> prediction;
+    };
+    auto predict_for = [&](const Hypothesis & hypothesis) -> const PredictorState & {
+        auto & prediction = *hypothesis.prediction;
+        if (!prediction.has_state) {
+            PredictorState state = prediction.before->state;
+            runner.predict_token(state, prediction.token);
+            prediction.state = std::move(state);
+            prediction.has_state = true;
+            prediction.before.reset();
+        }
+        return prediction.state;
+    };
+    auto better = [](const Hypothesis & a, const Hypothesis & b) { return a.score > b.score; };
+    auto merge = [&](std::vector<Hypothesis> & pool, Hypothesis candidate) {
+        for (auto & other : pool) {
+            if (other.frame == candidate.frame && other.text_hash == candidate.text_hash) {
+                const double high = std::max(other.score, candidate.score);
+                const double low = std::min(other.score, candidate.score);
+                if (better(candidate, other)) {
+                    other = std::move(candidate);
+                }
+                other.score = high + std::log1p(std::exp(low - high));
+                return;
+            }
+        }
+        pool.push_back(std::move(candidate));
+    };
+    auto extend_hash = [](uint64_t hash, int32_t token) {
+        hash = (hash ^ static_cast<uint64_t>(token)) * 0x9E3779B97F4A7C15ULL;
+        return hash ^ (hash >> 32);
+    };
+
+    PredictorState start = runner.reset_state();
+    runner.predict_token(start, blank);
+    std::vector<Hypothesis> beam(1);
+    beam.front().prediction = std::make_shared<Prediction>(Prediction{nullptr, start.token, true, start});
+    std::vector<std::pair<float, int32_t>> tokens;
+    const int64_t jdim = model.hp.joiner_dim;
+
+    while (true) {
+        int64_t frame = frames;
+        for (const auto & hypothesis : beam) {
+            frame = std::min(frame, hypothesis.frame);
+        }
+        if (frame == frames) {
+            break;
+        }
+        const auto active_end = std::stable_partition(
+            beam.begin(), beam.end(), [&](const Hypothesis & h) { return h.frame == frame; });
+        std::vector<Hypothesis> active(std::make_move_iterator(beam.begin()), std::make_move_iterator(active_end));
+        beam.erase(beam.begin(), active_end);
+        while (!active.empty()) {
+            const auto top = std::min_element(active.begin(), active.end(), better);
+            Hypothesis hypothesis = std::move(*top);
+            active.erase(top);
+            const auto ahead = std::partition(
+                beam.begin(), beam.end(), [&](const Hypothesis & other) { return better(other, hypothesis); });
+            if (ahead - beam.begin() >= beams) {
+                beam.erase(ahead, beam.end());
+                break;
+            }
+            if (!runner.joint(projected.data() + static_cast<size_t>(frame * jdim), predict_for(hypothesis).projected)) {
+                return false;
+            }
+            tokens.clear();
+            for (const int32_t id : runner.allowed) {
+                tokens.emplace_back(runner.logits[static_cast<size_t>(id)], id);
+            }
+            double max_score = -std::numeric_limits<double>::infinity();
+            for (const auto & item : tokens) {
+                max_score = std::max(max_score, static_cast<double>(item.first));
+            }
+            double sum = 0.0;
+            for (const auto & item : tokens) {
+                sum += std::exp(static_cast<double>(item.first) - max_score);
+            }
+            const double token_total = max_score + std::log(sum);
+            const auto count = std::min(tokens.size(), static_cast<size_t>(beams + 1));
+            const auto end = tokens.begin() + static_cast<std::ptrdiff_t>(count);
+            std::partial_sort(tokens.begin(), end, tokens.end(), std::greater<>());
+            for (auto token = tokens.begin(); token != end; ++token) {
+                const auto prediction = token->second == blank
+                    ? hypothesis.prediction
+                    : std::make_shared<Prediction>(Prediction{hypothesis.prediction, token->second, false, {}});
+                Hypothesis candidate = hypothesis;
+                candidate.score += static_cast<double>(token->first) - token_total;
+                int64_t step = 0;
+                if (token->second == blank) {
+                    step = 1;
+                } else {
+                    candidate.last = std::make_shared<Token>(
+                        Token{token->second, static_cast<int32_t>(frame), 0, hypothesis.last});
+                    candidate.text_hash = extend_hash(hypothesis.text_hash, token->second);
+                    candidate.prediction = prediction;
+                    if (hypothesis.symbols + 1 == kMaxSymbolsPerFrame) {
+                        step = 1;
+                    }
+                }
+                candidate.symbols = step == 0 ? hypothesis.symbols + 1 : 0;
+                candidate.frame = std::min<int64_t>(frame + step, frames);
+                merge(step == 0 ? active : beam, std::move(candidate));
+            }
+        }
+    }
+    auto best = std::min_element(beam.begin(), beam.end(), better);
+    if (best == beam.end()) {
+        return false;
+    }
+    for (auto token = best->last.get(); token != nullptr; token = token->previous.get()) {
+        out.tokens.push_back(token->id);
+        out.frames.push_back(token->frame);
+    }
+    std::reverse(out.tokens.begin(), out.tokens.end());
+    std::reverse(out.frames.begin(), out.frames.end());
+    return true;
+}
+
+}  // namespace
+
+std::string token_text(const std::string & token) {
+    if (token.size() < 2 || token.front() != '<' || token.back() != '>') {
+        return token;
+    }
+    const std::string dup = "<dup:";
+    if (token.compare(0, dup.size(), dup) == 0) {
+        const size_t separator = token.find(':', dup.size());
+        if (separator != std::string::npos) {
+            return token_text(token.substr(separator + 1, token.size() - separator - 2));
+        }
+    }
+    return {};
+}
+
+bool decode_tinyasr(const TinyAsrModel & model, const std::vector<float> & projected, int frames,
+                    int32_t language, int beams, DecodedResult & out, std::string & err) {
+    out.tokens.clear();
+    out.frames.clear();
+    const std::vector<int32_t> allowed = allowed_for_language(model, language);
+    DecoderRunner runner(model, allowed, language);
+    const int32_t blank = model.hp.blank_id;
+    const bool ok = beams > 1 ? decode_beam(model, runner, projected, frames, blank, beams, out)
+                              : decode_greedy(model, runner, projected, frames, blank, out);
+    if (!ok) {
+        err = "tinyasr: decoder produced a non-finite score";
+        return false;
+    }
+    return true;
+}
+
+std::string decode_tinyasr_text(const TinyAsrModel & model, const std::vector<int32_t> & tokens) {
+    std::string text;
+    for (const int32_t id : tokens) {
+        if (id >= 0 && id < static_cast<int32_t>(model.token_piece.size())) {
+            text += model.token_piece[static_cast<size_t>(id)];
+        }
+    }
+    const std::string marker = "\xE2\x96\x81";
+    for (size_t at = text.find(marker); at != std::string::npos; at = text.find(marker, at + 1)) {
+        text.replace(at, marker.size(), " ");
+    }
+    // Reference finish_segment cleanup: no straight quotes, balanced guillemets,
+    // trim trailing soft punctuation.
+    erase_all(text, "\"");
+    const std::string left = "\xC2\xAB";
+    const std::string right = "\xC2\xBB";
+    if (count_piece(text, left.c_str()) != count_piece(text, right.c_str())) {
+        erase_all(text, left.c_str());
+        erase_all(text, right.c_str());
+    }
+    text = trim_ascii(text);
+    const char * trailing[] = {" ", ",", ":", ";", "\xE2\x80\x94", "-"};
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const char * piece : trailing) {
+            const size_t n = std::strlen(piece);
+            if (text.size() >= n && text.compare(text.size() - n, n, piece) == 0) {
+                text.resize(text.size() - n);
+                changed = true;
+            }
+        }
+    }
+    return text;
+}
+
+}  // namespace transcribe::tinyasr
